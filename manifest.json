@@ -1,0 +1,11 @@
+{
+  "name": "SM480V BLE Tool",
+  "short_name": "SM480V",
+  "description": "Zero-build standalone PWA for reading live Fieldpiece SM480V manifold telemetry via Web Bluetooth manufacturerData advertisements.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#0b0e12",
+  "theme_color": "#0b0e12"
+}

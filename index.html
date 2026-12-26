@@ -1,0 +1,250 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, viewport-fit=cover"
+    />
+    <meta
+      name="description"
+      content="Standalone Web Bluetooth tool for reading live Fieldpiece SM480V HVAC manifold pressures and temperatures via passive BLE advertisements."
+    />
+    <meta name="theme-color" content="#0b0e12" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <title>SM480V BLE Tool — Fieldpiece Manifold Telemetry</title>
+    <link rel="manifest" href="./manifest.json" />
+    <link
+      rel="icon"
+      type="image/svg+xml"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230b0e12'/%3E%3Crect x='6' y='6' width='52' height='52' rx='10' fill='%23161d27' stroke='%23f5b800' stroke-width='3'/%3E%3Ctext x='32' y='40' text-anchor='middle' font-family='monospace' font-weight='700' font-size='22' fill='%23f5b800'%3E480%3C/text%3E%3C/svg%3E"
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@500;600;700&family=JetBrains+Mono:wght@500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="top-header" aria-label="Instrument status">
+        <div class="header-main">
+          <div class="brand-group">
+            <h1 class="app-title">SM480V</h1>
+            <p class="app-subtitle">Fieldpiece BLE Telemetry</p>
+          </div>
+          <div
+            id="status-pill"
+            class="status-pill"
+            data-state="idle"
+            role="status"
+            aria-live="polite"
+          >
+            <span class="status-dot" aria-hidden="true"></span>
+            <span id="status-label">Idle</span>
+          </div>
+        </div>
+
+        <div class="header-meta" aria-label="Signal and update metrics">
+          <div class="meta-item">
+            <span class="meta-label">RSSI</span>
+            <div class="rssi-display">
+              <div
+                id="rssi-bars"
+                class="rssi-bars"
+                data-level="0"
+                aria-hidden="true"
+              >
+                <span></span>
+                <span></span>
+                <span></span>
+                <span></span>
+              </div>
+              <span id="rssi-value" class="meta-value">-- dBm</span>
+            </div>
+          </div>
+
+          <div class="meta-divider" aria-hidden="true"></div>
+
+          <div class="meta-item meta-item-right">
+            <span class="meta-label">Updated</span>
+            <time id="last-updated" class="meta-value" datetime="">--:--:--</time>
+          </div>
+        </div>
+      </header>
+
+      <div
+        id="notice-banner"
+        class="notice-banner"
+        role="alert"
+        hidden
+      >
+        <p id="notice-text" class="notice-text"></p>
+      </div>
+
+      <main class="main-content">
+        <section class="control-deck" aria-label="Bluetooth controls">
+          <div class="control-primary-row">
+            <button
+              id="btn-pair"
+              class="btn-primary"
+              type="button"
+            >
+              <svg
+                class="btn-icon"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2.2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
+                <path d="m7 7 10 10-5 5V2l5 5L7 17" />
+              </svg>
+              <span>Pair SM480V</span>
+            </button>
+
+            <label class="switch-control" for="toggle-watch">
+              <span class="switch-copy">
+                <span class="switch-title">Auto-connect / Watch</span>
+                <span id="watch-sublabel" class="switch-sublabel">Passive listen off</span>
+              </span>
+              <span class="switch-track-wrap">
+                <input
+                  id="toggle-watch"
+                  class="switch-input"
+                  type="checkbox"
+                  role="switch"
+                  aria-checked="false"
+                />
+                <span class="switch-track" aria-hidden="true">
+                  <span class="switch-thumb"></span>
+                </span>
+              </span>
+            </label>
+          </div>
+
+          <div class="control-secondary-row">
+            <label class="checkbox-control" for="toggle-accept-all">
+              <input
+                id="toggle-accept-all"
+                class="checkbox-input"
+                type="checkbox"
+              />
+              <span class="checkbox-label">
+                Fallback: scan all BLE devices (<code>acceptAllDevices</code>)
+              </span>
+            </label>
+            <span id="device-name-readout" class="device-tag">No device paired</span>
+          </div>
+        </section>
+
+        <section class="telemetry-section" aria-label="Live manifold telemetry">
+          <div class="telemetry-grid">
+            <article class="telemetry-card card-low" id="card-low">
+              <div class="card-header">
+                <div class="card-title-group">
+                  <h2 class="card-code">LOW</h2>
+                  <span class="card-desc">Suction Pressure</span>
+                </div>
+                <span class="card-unit">psig</span>
+              </div>
+              <div class="card-reading">
+                <output id="val-low" class="reading-value" aria-label="Low pressure in psig">--.-</output>
+              </div>
+            </article>
+
+            <article class="telemetry-card card-high" id="card-high">
+              <div class="card-header">
+                <div class="card-title-group">
+                  <h2 class="card-code">HIGH</h2>
+                  <span class="card-desc">Liquid Pressure</span>
+                </div>
+                <span class="card-unit">psig</span>
+              </div>
+              <div class="card-reading">
+                <output id="val-high" class="reading-value" aria-label="High pressure in psig">--.-</output>
+              </div>
+            </article>
+
+            <article class="telemetry-card card-low" id="card-slt">
+              <div class="card-header">
+                <div class="card-title-group">
+                  <h2 class="card-code">SLT</h2>
+                  <span class="card-desc">Suction Line Temp</span>
+                </div>
+                <span class="card-unit">°F</span>
+              </div>
+              <div class="card-reading">
+                <output id="val-slt" class="reading-value" aria-label="Suction line temperature in degrees Fahrenheit">--.-</output>
+              </div>
+            </article>
+
+            <article class="telemetry-card card-high" id="card-llt">
+              <div class="card-header">
+                <div class="card-title-group">
+                  <h2 class="card-code">LLT</h2>
+                  <span class="card-desc">Liquid Line Temp</span>
+                </div>
+                <span class="card-unit">°F</span>
+              </div>
+              <div class="card-reading">
+                <output id="val-llt" class="reading-value" aria-label="Liquid line temperature in degrees Fahrenheit">--.-</output>
+              </div>
+            </article>
+          </div>
+        </section>
+
+        <section class="debug-section" aria-label="BLE debug log">
+          <details id="debug-panel" class="debug-panel">
+            <summary class="debug-summary">
+              <div class="debug-summary-left">
+                <span class="debug-chevron" aria-hidden="true"></span>
+                <span class="debug-title">Debug Log</span>
+                <span id="frame-counter" class="frame-counter">0 frames</span>
+              </div>
+              <span class="debug-hint">0x5046 rawHex &amp; events</span>
+            </summary>
+
+            <div class="debug-body">
+              <div class="raw-hex-panel">
+                <div class="raw-hex-header">
+                  <span class="raw-hex-label">Latest 0x5046 Payload (bytes 6–13 decoded)</span>
+                  <button id="btn-copy-hex" class="btn-utility" type="button" disabled>
+                    Copy Hex
+                  </button>
+                </div>
+                <code id="raw-hex-output" class="raw-hex-output">Waiting for advertisement frame...</code>
+              </div>
+
+              <div class="debug-toolbar">
+                <span class="debug-toolbar-label">BLE Event Stream</span>
+                <div class="debug-toolbar-actions">
+                  <button id="btn-simulate" class="btn-utility" type="button">
+                    Simulate Frame
+                  </button>
+                  <button id="btn-clear-log" class="btn-utility" type="button">
+                    Clear
+                  </button>
+                </div>
+              </div>
+
+              <ul
+                id="debug-log-list"
+                class="debug-log-list"
+                aria-live="off"
+                aria-label="Timestamped Bluetooth event log"
+              ></ul>
+            </div>
+          </details>
+        </section>
+      </main>
+    </div>
+
+    <script type="module" src="./js/app.js"></script>
+  </body>
+</html>
