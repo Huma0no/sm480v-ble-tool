@@ -5,7 +5,8 @@
  * Connects {@link Sm480vBleManager} to the DOM: renders live 4-channel HVAC
  * manifold telemetry (LOW, HIGH, SLT, LLT), status pill, RSSI signal readout,
  * last-updated timestamp, pairing/watch controls, persisted auto-watch
- * preference, and the collapsible Debug Log with live rawHex inspection.
+ * preference, live byte-level diff highlighting for reverse engineering
+ * unknown 0x5046 payload offsets, and labeled JSON snapshot copying.
  */
 
 import {
@@ -30,7 +31,22 @@ const STATUS_LABELS = Object.freeze({
   [BleState.UNSUPPORTED]: "Unsupported",
 });
 
-/** @type {Record<string, HTMLElement | null>} */
+/**
+ * Known SM480V payload byte metadata for offsets 6–13.
+ * @readonly
+ */
+const MAPPED_BYTE_META = Object.freeze({
+  6: { field: "lowPsig (LSB)", side: "low" },
+  7: { field: "lowPsig (MSB)", side: "low" },
+  8: { field: "highPsig (LSB)", side: "high" },
+  9: { field: "highPsig (MSB)", side: "high" },
+  10: { field: "sltF (LSB)", side: "low" },
+  11: { field: "sltF (MSB)", side: "low" },
+  12: { field: "lltF (LSB)", side: "high" },
+  13: { field: "lltF (MSB)", side: "high" },
+});
+
+/** @type {Record<string, any>} */
 const els = {
   statusPill: document.getElementById("status-pill"),
   statusLabel: document.getElementById("status-label"),
@@ -55,8 +71,14 @@ const els = {
     document.getElementById("card-llt"),
   ],
   frameCounter: document.getElementById("frame-counter"),
+  diffCounter: document.getElementById("diff-counter"),
   rawHexOutput: document.getElementById("raw-hex-output"),
   btnCopyHex: document.getElementById("btn-copy-hex"),
+  snapshotLabel: document.getElementById("snapshot-label"),
+  btnCopySnapshot: document.getElementById("btn-copy-snapshot"),
+  snapshotStatus: document.getElementById("snapshot-status"),
+  snapshotFallback: document.getElementById("snapshot-fallback"),
+  snapshotFallbackText: document.getElementById("snapshot-fallback-text"),
   btnSimulate: document.getElementById("btn-simulate"),
   btnClearLog: document.getElementById("btn-clear-log"),
   debugLogList: document.getElementById("debug-log-list"),
@@ -64,7 +86,15 @@ const els = {
 
 let frameCount = 0;
 let latestRawHex = "";
+/** @type {string[]} */
+let latestBytes = [];
+/** @type {string[] | null} */
+let previousBytes = null;
+/** @type {import("./ble-manager.js").BleTelemetryEvent | null} */
+let latestReading = null;
 let pulseTimeoutId = null;
+let snapshotStatusTimeoutId = null;
+let simTick = 0;
 
 /**
  * Formats an ISO timestamp string to local wall-clock time (HH:MM:SS).
@@ -136,40 +166,176 @@ function showNotice(message, variant = "error") {
 }
 
 /**
- * Renders the rawHex string in the debug drawer, highlighting bytes 6–13
- * where the four Int16 telemetry fields reside.
+ * Copies text to the clipboard using the async Clipboard API when permitted,
+ * falling back to an offscreen textarea and `document.execCommand("copy")`.
+ *
+ * @param {string} text
+ * @returns {Promise<boolean>} True if copying succeeded.
+ */
+async function copyTextToClipboard(text) {
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall through to legacy textarea copy fallback.
+    }
+  }
+
+  try {
+    const textarea = document.createElement("textarea");
+    textarea.value = text;
+    textarea.setAttribute("readonly", "");
+    textarea.style.position = "fixed";
+    textarea.style.top = "-9999px";
+    textarea.style.left = "-9999px";
+    document.body.appendChild(textarea);
+    textarea.focus();
+    textarea.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(textarea);
+    return Boolean(ok);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Displays a brief inline confirmation or warning message beneath the snapshot bar.
+ *
+ * @param {string} message
+ * @param {"ok" | "warn"} [variant="ok"]
+ */
+function showSnapshotStatus(message, variant = "ok") {
+  if (!els.snapshotStatus) return;
+  els.snapshotStatus.textContent = message;
+  els.snapshotStatus.dataset.variant = variant;
+  els.snapshotStatus.hidden = false;
+
+  window.clearTimeout(snapshotStatusTimeoutId);
+  snapshotStatusTimeoutId = window.setTimeout(() => {
+    if (els.snapshotStatus) {
+      els.snapshotStatus.hidden = true;
+    }
+  }, 2400);
+}
+
+/**
+ * Builds a structured JSON snapshot of the latest received SM480V frame for
+ * bench reverse-engineering notes.
+ *
+ * @returns {object | null}
+ */
+function buildSnapshotPayload() {
+  if (!latestReading) return null;
+
+  return {
+    label: (els.snapshotLabel?.value || "").trim(),
+    timestamp: latestReading.timestamp,
+    rssi: latestReading.rssi,
+    rawHex: latestReading.rawHex,
+    bytes: latestBytes.slice(),
+    parsed: {
+      lowPsig: latestReading.lowPsig,
+      highPsig: latestReading.highPsig,
+      sltF: latestReading.sltF,
+      lltF: latestReading.lltF,
+    },
+  };
+}
+
+/**
+ * Renders the rawHex byte array as an indexed grid (00–26), highlighting
+ * bytes that changed compared to the previous frame while preserving low/high
+ * visual markers for already-mapped telemetry offsets 6–13.
  *
  * @param {string} rawHex
  */
 function renderRawHex(rawHex) {
   if (!els.rawHexOutput) return;
+
   latestRawHex = rawHex;
+  const bytes = rawHex.split(" ").filter(Boolean);
+  latestBytes = bytes;
+
   if (els.btnCopyHex) {
-    els.btnCopyHex.disabled = !rawHex;
+    els.btnCopyHex.disabled = bytes.length === 0;
+  }
+  if (els.btnCopySnapshot) {
+    els.btnCopySnapshot.disabled = bytes.length === 0 || !latestReading;
   }
 
-  const bytes = rawHex.split(" ").filter(Boolean);
   els.rawHexOutput.textContent = "";
 
-  if (bytes.length < 14) {
-    els.rawHexOutput.textContent = rawHex || "Waiting for advertisement frame...";
+  if (bytes.length === 0) {
+    const placeholder = document.createElement("span");
+    placeholder.className = "raw-hex-placeholder";
+    placeholder.textContent = "Waiting for advertisement frame...";
+    els.rawHexOutput.append(placeholder);
+    if (els.diffCounter) els.diffCounter.hidden = true;
     return;
   }
 
-  const prefix = bytes.slice(0, 6).join(" ");
-  const slice = bytes.slice(6, 14).join(" ");
-  const suffix = bytes.slice(14).join(" ");
+  const hasPrevious = Array.isArray(previousBytes);
+  let changedCount = 0;
+  const fragment = document.createDocumentFragment();
 
-  els.rawHexOutput.append(document.createTextNode(`${prefix} `));
-  const highlight = document.createElement("span");
-  highlight.className = "hex-slice";
-  highlight.title = "Bytes 6–13: LOW, HIGH, SLT, LLT (Int16 LE / 10)";
-  highlight.textContent = slice;
-  els.rawHexOutput.append(highlight);
+  for (let i = 0; i < bytes.length; i += 1) {
+    const byte = bytes[i];
+    const prevByte = hasPrevious ? previousBytes[i] : undefined;
+    const isChanged = hasPrevious && prevByte !== byte;
+    if (isChanged) {
+      changedCount += 1;
+    }
 
-  if (suffix) {
-    els.rawHexOutput.append(document.createTextNode(` ${suffix}`));
+    const mapped = MAPPED_BYTE_META[i];
+    const indexText = String(i).padStart(2, "0");
+
+    const cell = document.createElement("span");
+    cell.className = "byte-cell";
+    cell.dataset.index = indexText;
+    cell.dataset.changed = String(isChanged);
+
+    if (mapped) {
+      cell.classList.add(mapped.side === "low" ? "is-mapped-low" : "is-mapped-high");
+    }
+    if (isChanged) {
+      cell.classList.add("is-changed");
+    }
+
+    const roleLabel = mapped ? mapped.field : "unknown";
+    const diffLabel = isChanged
+      ? ` — changed from ${prevByte ?? "n/a"} to ${byte}`
+      : "";
+    cell.title = `Byte ${indexText} (${roleLabel})${diffLabel}`;
+
+    const idxEl = document.createElement("span");
+    idxEl.className = "byte-idx";
+    idxEl.textContent = indexText;
+
+    const valEl = document.createElement("span");
+    valEl.className = "byte-val";
+    valEl.textContent = byte;
+
+    cell.append(idxEl, valEl);
+    fragment.append(cell);
   }
+
+  els.rawHexOutput.append(fragment);
+
+  if (els.diffCounter) {
+    els.diffCounter.hidden = false;
+    if (!hasPrevious) {
+      els.diffCounter.textContent = "Initial frame";
+      els.diffCounter.dataset.zero = "true";
+    } else {
+      els.diffCounter.textContent = `${changedCount} changed`;
+      els.diffCounter.dataset.zero = String(changedCount === 0);
+    }
+  }
+
+  // Persist current byte array in memory for next frame diffing.
+  previousBytes = bytes.slice();
 }
 
 /**
@@ -223,6 +389,7 @@ function appendLogEntry(entry) {
  */
 function renderReading(reading) {
   frameCount += 1;
+  latestReading = reading;
 
   const outputs = [
     [els.valLow, reading.lowPsig],
@@ -347,8 +514,11 @@ function loadAutoWatchPref() {
 /**
  * Generates a realistic 27-byte Fieldpiece SM480V manufacturerData buffer and
  * runs it through `parseSm480vManufacturerData` for offline UI/parser testing.
+ * Varies both mapped telemetry bytes (6–13) and sample unknown offsets (3, 16, 22)
+ * on successive clicks to verify live byte-diff highlighting.
  */
 function simulateSm480vFrame() {
+  simTick += 1;
   const buffer = new ArrayBuffer(27);
   const view = new DataView(buffer);
 
@@ -356,21 +526,27 @@ function simulateSm480vFrame() {
   view.setUint8(0, 0x04);
   view.setUint8(1, 0x80);
   view.setUint8(2, 0x01);
-  view.setUint8(3, 0x00);
+  view.setUint8(3, simTick % 2 === 0 ? 0x02 : 0x00);
   view.setUint8(4, 0x10);
   view.setUint8(5, 0x00);
 
-  // Realistic R-410A cooling telemetry with slight jitter
+  // Realistic R-410A cooling telemetry with deterministic delta + slight jitter
   const jitter = () => Math.round((Math.random() - 0.5) * 8);
-  const lowRaw = 1185 + jitter();  // ~118.5 psig
-  const highRaw = 3420 + jitter(); // ~342.0 psig
-  const sltRaw = 542 + jitter();   // ~54.2 °F
-  const lltRaw = 968 + jitter();   // ~96.8 °F
+  const lowRaw = 1185 + (simTick % 5) + jitter();  // ~118.5 psig
+  const highRaw = 3420 + (simTick % 7) + jitter(); // ~342.0 psig
+  const sltRaw = 542 + (simTick % 3) + jitter();   // ~54.2 °F
+  const lltRaw = 968 + (simTick % 4) + jitter();   // ~96.8 °F
 
   view.setInt16(6, lowRaw, true);
   view.setInt16(8, highRaw, true);
   view.setInt16(10, sltRaw, true);
   view.setInt16(12, lltRaw, true);
+
+  // Sample unknown trailing bytes (14–26) with rolling sequence & status bits
+  view.setUint8(14, 0x0a);
+  view.setUint8(16, simTick & 0xff);
+  view.setUint8(22, simTick % 3 === 0 ? 0x05 : 0x01);
+  view.setUint8(26, 0x7f);
 
   const parsed = parseSm480vManufacturerData(view);
   const simulatedRssi = -58 + Math.round((Math.random() - 0.5) * 10);
@@ -454,20 +630,66 @@ els.toggleWatch?.addEventListener("change", async () => {
 });
 
 els.btnCopyHex?.addEventListener("click", async () => {
-  if (!latestRawHex || !navigator.clipboard) return;
-  try {
-    await navigator.clipboard.writeText(latestRawHex);
-    const originalText = els.btnCopyHex.textContent;
-    els.btnCopyHex.textContent = "Copied";
+  if (!latestRawHex) return;
+  const copied = await copyTextToClipboard(latestRawHex);
+  if (copied) {
+    els.btnCopyHex.textContent = "Copied!";
     window.setTimeout(() => {
-      if (els.btnCopyHex) els.btnCopyHex.textContent = originalText;
-    }, 1200);
-  } catch {
+      if (els.btnCopyHex) els.btnCopyHex.textContent = "Copy Hex";
+    }, 1400);
+  } else {
     appendLogEntry({
       level: "warn",
       timestamp: new Date().toISOString(),
       message: "Clipboard access denied by browser.",
     });
+  }
+});
+
+els.btnCopySnapshot?.addEventListener("click", async () => {
+  const snapshot = buildSnapshotPayload();
+  if (!snapshot) return;
+
+  const json = JSON.stringify(snapshot, null, 2);
+  const copied = await copyTextToClipboard(json);
+
+  if (copied) {
+    if (els.snapshotFallback) els.snapshotFallback.hidden = true;
+    els.btnCopySnapshot.textContent = "Copied!";
+    showSnapshotStatus(
+      snapshot.label ? `Copied! (${snapshot.label})` : "Copied!",
+      "ok"
+    );
+    window.setTimeout(() => {
+      if (els.btnCopySnapshot) els.btnCopySnapshot.textContent = "Copy Snapshot";
+    }, 1600);
+    appendLogEntry({
+      level: "info",
+      timestamp: new Date().toISOString(),
+      message: snapshot.label
+        ? `Copied JSON snapshot ("${snapshot.label}").`
+        : "Copied JSON snapshot.",
+    });
+  } else {
+    if (els.snapshotFallback && els.snapshotFallbackText) {
+      els.snapshotFallbackText.value = json;
+      els.snapshotFallback.hidden = false;
+      els.snapshotFallbackText.focus();
+      els.snapshotFallbackText.select();
+    }
+    showSnapshotStatus("Clipboard blocked — copy JSON below", "warn");
+    appendLogEntry({
+      level: "warn",
+      timestamp: new Date().toISOString(),
+      message: "Clipboard restricted; displayed snapshot JSON for manual copy.",
+    });
+  }
+});
+
+els.snapshotLabel?.addEventListener("keydown", (event) => {
+  if (event.key === "Enter" && els.btnCopySnapshot && !els.btnCopySnapshot.disabled) {
+    event.preventDefault();
+    els.btnCopySnapshot.click();
   }
 });
 

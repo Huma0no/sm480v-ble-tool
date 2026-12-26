@@ -213,12 +213,76 @@
             <div class="debug-body">
               <div class="raw-hex-panel">
                 <div class="raw-hex-header">
-                  <span class="raw-hex-label">Latest 0x5046 Payload (bytes 6–13 decoded)</span>
+                  <div class="raw-hex-title-group">
+                    <span class="raw-hex-label">Latest 0x5046 Payload</span>
+                    <span id="diff-counter" class="diff-counter" hidden>0 changed</span>
+                  </div>
                   <button id="btn-copy-hex" class="btn-utility" type="button" disabled>
                     Copy Hex
                   </button>
                 </div>
-                <code id="raw-hex-output" class="raw-hex-output">Waiting for advertisement frame...</code>
+                <div
+                  id="raw-hex-output"
+                  class="raw-hex-grid"
+                  role="region"
+                  aria-label="Latest 0x5046 hexadecimal payload byte grid"
+                >
+                  <span class="raw-hex-placeholder">Waiting for advertisement frame...</span>
+                </div>
+                <div class="byte-legend" aria-label="Byte highlight legend">
+                  <span class="legend-item">
+                    <span class="legend-swatch legend-low" aria-hidden="true"></span>
+                    <span>6–7, 10–11 LOW / SLT</span>
+                  </span>
+                  <span class="legend-item">
+                    <span class="legend-swatch legend-high" aria-hidden="true"></span>
+                    <span>8–9, 12–13 HIGH / LLT</span>
+                  </span>
+                  <span class="legend-item">
+                    <span class="legend-swatch legend-changed" aria-hidden="true"></span>
+                    <span>Changed vs prev</span>
+                  </span>
+                </div>
+              </div>
+
+              <div class="snapshot-panel" aria-label="Bench snapshot capture">
+                <div class="snapshot-row">
+                  <input
+                    id="snapshot-label"
+                    class="snapshot-input"
+                    type="text"
+                    maxlength="80"
+                    autocomplete="off"
+                    placeholder='Label (e.g., "R410A", "Vacuum 500um", "Probe unplugged")'
+                    aria-label="Optional snapshot label"
+                  />
+                  <button
+                    id="btn-copy-snapshot"
+                    class="btn-utility btn-snapshot"
+                    type="button"
+                    disabled
+                  >
+                    Copy Snapshot
+                  </button>
+                </div>
+                <span
+                  id="snapshot-status"
+                  class="snapshot-status"
+                  role="status"
+                  aria-live="polite"
+                  hidden
+                ></span>
+                <div id="snapshot-fallback" class="snapshot-fallback" hidden>
+                  <label class="snapshot-fallback-label" for="snapshot-fallback-text">
+                    Clipboard restricted — copy JSON manually:
+                  </label>
+                  <textarea
+                    id="snapshot-fallback-text"
+                    class="snapshot-fallback-text"
+                    rows="5"
+                    readonly
+                  ></textarea>
+                </div>
               </div>
 
               <div class="debug-toolbar">
