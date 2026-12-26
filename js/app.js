@@ -12,6 +12,7 @@
 
 import {
   FIELDPIECE_COMPANY_ID,
+  DISCONNECTED_TEMP_SENTINEL,
   parseSm480vManufacturerData,
 } from "./sm480v-parser.js";
 import { BleState, Sm480vBleManager } from "./ble-manager.js";
@@ -34,18 +35,24 @@ const STATUS_LABELS = Object.freeze({
 });
 
 /**
- * Known SM480V payload byte metadata for offsets 6–13.
+ * Verified SM480V payload byte metadata for mapped offsets.
  * @readonly
  */
 const MAPPED_BYTE_META = Object.freeze({
-  6: { field: "lowPsig (LSB)", side: "low" },
-  7: { field: "lowPsig (MSB)", side: "low" },
-  8: { field: "highPsig (LSB)", side: "high" },
-  9: { field: "highPsig (MSB)", side: "high" },
-  10: { field: "sltF (LSB)", side: "low" },
-  11: { field: "sltF (MSB)", side: "low" },
-  12: { field: "lltF (LSB)", side: "high" },
-  13: { field: "lltF (MSB)", side: "high" },
+  6: { field: "lowPsig (LSB)", group: "low" },
+  7: { field: "lowPsig (MSB)", group: "low" },
+  8: { field: "highPsig (LSB)", group: "high" },
+  9: { field: "highPsig (MSB)", group: "high" },
+  10: { field: "sltF (LSB)", group: "low" },
+  11: { field: "sltF (MSB)", group: "low" },
+  12: { field: "lltF (LSB)", group: "high" },
+  13: { field: "lltF (MSB)", group: "high" },
+  15: { field: "microns (LSB)", group: "aux" },
+  16: { field: "microns (MSB)", group: "aux" },
+  17: { field: "vacuumFlag (0x00 = vacuum)", group: "aux" },
+  20: { field: "oddbF (LSB)", group: "aux" },
+  21: { field: "oddbF (MSB)", group: "aux" },
+  25: { field: "refrigerantId", group: "aux" },
 });
 
 /** @type {Record<string, any>} */
@@ -54,6 +61,7 @@ const els = {
   statusLabel: document.getElementById("status-label"),
   rssiBars: document.getElementById("rssi-bars"),
   rssiValue: document.getElementById("rssi-value"),
+  refrigerantBadge: document.getElementById("refrigerant-badge"),
   lastUpdated: document.getElementById("last-updated"),
   noticeBanner: document.getElementById("notice-banner"),
   noticeText: document.getElementById("notice-text"),
@@ -66,11 +74,17 @@ const els = {
   valHigh: document.getElementById("val-high"),
   valSlt: document.getElementById("val-slt"),
   valLlt: document.getElementById("val-llt"),
+  valOddb: document.getElementById("val-oddb"),
+  valMicrons: document.getElementById("val-microns"),
+  cardVacuum: document.getElementById("card-vacuum"),
+  vacuumModeDesc: document.getElementById("vacuum-mode-desc"),
   cards: [
     document.getElementById("card-low"),
     document.getElementById("card-high"),
     document.getElementById("card-slt"),
     document.getElementById("card-llt"),
+    document.getElementById("card-oddb"),
+    document.getElementById("card-vacuum"),
   ],
   frameCounter: document.getElementById("frame-counter"),
   diffCounter: document.getElementById("diff-counter"),
@@ -241,20 +255,27 @@ function buildSnapshotPayload() {
     timestamp: latestReading.timestamp,
     rssi: latestReading.rssi,
     rawHex: latestReading.rawHex,
-    bytes: latestBytes.slice(),
+    bytes: Array.isArray(latestReading.bytes)
+      ? latestReading.bytes.slice()
+      : latestBytes.slice(),
     parsed: {
       lowPsig: latestReading.lowPsig,
       highPsig: latestReading.highPsig,
       sltF: latestReading.sltF,
       lltF: latestReading.lltF,
+      oddbF: latestReading.oddbF ?? null,
+      microns: latestReading.microns ?? null,
+      vacuumFlag: latestReading.vacuumFlag ?? null,
+      refrigerantId: latestReading.refrigerantId ?? null,
+      refrigerant: latestReading.refrigerant ?? null,
     },
   };
 }
 
 /**
  * Renders the rawHex byte array as an indexed grid (00–26), highlighting
- * bytes that changed compared to the previous frame while preserving low/high
- * visual markers for already-mapped telemetry offsets 6–13.
+ * bytes that changed compared to the previous frame while preserving visual
+ * markers for mapped offsets (6–13, 15–17, 20–21, 25).
  *
  * @param {string} rawHex
  */
@@ -304,7 +325,13 @@ function renderRawHex(rawHex) {
     cell.dataset.changed = String(isChanged);
 
     if (mapped) {
-      cell.classList.add(mapped.side === "low" ? "is-mapped-low" : "is-mapped-high");
+      if (mapped.group === "low") {
+        cell.classList.add("is-mapped-low");
+      } else if (mapped.group === "high") {
+        cell.classList.add("is-mapped-high");
+      } else {
+        cell.classList.add("is-mapped-aux");
+      }
     }
     if (isChanged) {
       cell.classList.add("is-changed");
@@ -390,7 +417,26 @@ function appendLogEntry(entry) {
 }
 
 /**
- * Updates the 4 telemetry cards, RSSI display, last-updated time, and live rawHex.
+ * Formats a nullable numeric telemetry value to fixed decimals or `"--"`.
+ *
+ * @param {HTMLElement | null} el
+ * @param {number | null | undefined} value
+ * @param {number} [decimals=1]
+ */
+function setNumericOutput(el, value, decimals = 1) {
+  if (!el) return;
+  if (typeof value === "number" && !Number.isNaN(value)) {
+    el.textContent = decimals > 0 ? value.toFixed(decimals) : String(Math.round(value));
+    el.dataset.empty = "false";
+  } else {
+    el.textContent = "--";
+    el.dataset.empty = "true";
+  }
+}
+
+/**
+ * Updates all manifold telemetry cards (LOW, HIGH, SLT, LLT, ODDB, Vacuum),
+ * refrigerant badge, RSSI display, last-updated time, and live rawHex grid.
  *
  * @param {import("./ble-manager.js").BleTelemetryEvent} reading
  */
@@ -398,17 +444,31 @@ function renderReading(reading) {
   frameCount += 1;
   latestReading = reading;
 
-  const outputs = [
-    [els.valLow, reading.lowPsig],
-    [els.valHigh, reading.highPsig],
-    [els.valSlt, reading.sltF],
-    [els.valLlt, reading.lltF],
-  ];
+  setNumericOutput(els.valLow, reading.lowPsig, 1);
+  setNumericOutput(els.valHigh, reading.highPsig, 1);
+  setNumericOutput(els.valSlt, reading.sltF, 1);
+  setNumericOutput(els.valLlt, reading.lltF, 1);
+  setNumericOutput(els.valOddb, reading.oddbF, 1);
+  setNumericOutput(els.valMicrons, reading.microns, 0);
 
-  for (const [el, value] of outputs) {
-    if (!el) continue;
-    el.textContent = value.toFixed(1);
-    el.dataset.empty = "false";
+  const isVacuumActive = reading.vacuumFlag === 0x00 && typeof reading.microns === "number";
+  if (els.cardVacuum) {
+    els.cardVacuum.classList.toggle("is-vacuum-active", isVacuumActive);
+  }
+  if (els.vacuumModeDesc) {
+    els.vacuumModeDesc.textContent = isVacuumActive
+      ? "Vacuum Mode Active"
+      : "Microns (Inactive)";
+  }
+
+  if (els.refrigerantBadge) {
+    if (reading.refrigerant) {
+      els.refrigerantBadge.textContent = reading.refrigerant;
+      els.refrigerantBadge.dataset.empty = "false";
+    } else {
+      els.refrigerantBadge.textContent = "--";
+      els.refrigerantBadge.dataset.empty = "true";
+    }
   }
 
   if (els.rssiValue) {
@@ -660,8 +720,8 @@ function loadAutoWatchPref() {
 /**
  * Generates a realistic 27-byte Fieldpiece SM480V manufacturerData buffer and
  * runs it through `parseSm480vManufacturerData` for offline UI/parser testing.
- * Varies both mapped telemetry bytes (6–13) and sample unknown offsets (3, 16, 22)
- * on successive clicks to verify live byte-diff highlighting.
+ * Cycles through normal cooling frames, disconnected probe sentinels (0x8AD0),
+ * vacuum mode frames (byte[17] === 0x00), and verified refrigerant IDs.
  */
 function simulateSm480vFrame() {
   simTick += 1;
@@ -676,22 +736,51 @@ function simulateSm480vFrame() {
   view.setUint8(4, 0x10);
   view.setUint8(5, 0x00);
 
-  // Realistic R-410A cooling telemetry with deterministic delta + slight jitter
+  const cycle = simTick % 4;
+  const refrigerantIds = [0x00, 0x2c, 0x01, 0x4d]; // R-22, R-32, R-410A, R-454B
+  const refrigerantId = refrigerantIds[cycle];
+
   const jitter = () => Math.round((Math.random() - 0.5) * 8);
-  const lowRaw = 1185 + (simTick % 5) + jitter();  // ~118.5 psig
-  const highRaw = 3420 + (simTick % 7) + jitter(); // ~342.0 psig
-  const sltRaw = 542 + (simTick % 3) + jitter();   // ~54.2 °F
-  const lltRaw = 968 + (simTick % 4) + jitter();   // ~96.8 °F
+  const lowRaw = cycle === 3 ? -145 : 1185 + (simTick % 5) + jitter();
+  const highRaw = cycle === 3 ? -144 : 3420 + (simTick % 7) + jitter();
+  const sltRaw = 542 + (simTick % 3) + jitter();
+  const lltRaw = 968 + (simTick % 4) + jitter();
+  const oddbRaw = 824 + (simTick % 5) + jitter();
 
   view.setInt16(6, lowRaw, true);
   view.setInt16(8, highRaw, true);
-  view.setInt16(10, sltRaw, true);
-  view.setInt16(12, lltRaw, true);
 
-  // Sample unknown trailing bytes (14–26) with rolling sequence & status bits
+  // Cycle 2: simulate disconnected SLT probe (0x8AD0)
+  if (cycle === 2) {
+    view.setUint16(10, DISCONNECTED_TEMP_SENTINEL, true);
+  } else {
+    view.setInt16(10, sltRaw, true);
+  }
+
+  view.setInt16(12, lltRaw, true);
   view.setUint8(14, 0x0a);
-  view.setUint8(16, simTick & 0xff);
+
+  // Cycles 3 and 0: simulate vacuum mode (byte 17 = 0x00) with verified micron values
+  if (cycle === 3) {
+    view.setUint16(15, 547, true); // 23 02 -> 547 μm
+    view.setUint8(17, 0x00);
+  } else if (cycle === 0) {
+    view.setUint16(15, 4485, true); // 85 11 -> 4485 μm
+    view.setUint8(17, 0x00);
+  } else {
+    view.setUint16(15, 0x0000, true);
+    view.setUint8(17, 0x0c); // Inactive vacuum mode
+  }
+
+  // Cycle 3: simulate disconnected ODDB probe (0x8AD0)
+  if (cycle === 3) {
+    view.setUint16(20, DISCONNECTED_TEMP_SENTINEL, true);
+  } else {
+    view.setInt16(20, oddbRaw, true);
+  }
+
   view.setUint8(22, simTick % 3 === 0 ? 0x05 : 0x01);
+  view.setUint8(25, refrigerantId);
   view.setUint8(26, 0x7f);
 
   const parsed = parseSm480vManufacturerData(view);
@@ -709,16 +798,27 @@ function simulateSm480vFrame() {
     els.statusLabel.textContent = STATUS_LABELS[BleState.RECEIVING];
   }
 
+  const fmtTemp = (v) => (typeof v === "number" ? `${v.toFixed(1)} °F` : "--");
+  const vacPart = parsed.microns !== null ? ` | VAC ${parsed.microns} μm` : "";
+  const refPart = parsed.refrigerant ? ` | ${parsed.refrigerant}` : "";
+
   appendLogEntry({
     level: "data",
     timestamp: parsed.timestamp,
-    message: `SIM 0x${FIELDPIECE_COMPANY_ID.toString(16).toUpperCase()} (${simulatedRssi} dBm) | LOW ${parsed.lowPsig.toFixed(1)} psig | HIGH ${parsed.highPsig.toFixed(1)} psig | SLT ${parsed.sltF.toFixed(1)} °F | LLT ${parsed.lltF.toFixed(1)} °F`,
+    message: `SIM 0x${FIELDPIECE_COMPANY_ID.toString(16).toUpperCase()} (${simulatedRssi} dBm) | LOW ${parsed.lowPsig.toFixed(1)} psig | HIGH ${parsed.highPsig.toFixed(1)} psig | SLT ${fmtTemp(parsed.sltF)} | LLT ${fmtTemp(parsed.lltF)} | ODDB ${fmtTemp(parsed.oddbF)}${vacPart}${refPart}`,
     rawHex: parsed.rawHex,
   });
 }
 
 // Initialize telemetry outputs as empty placeholders.
-for (const el of [els.valLow, els.valHigh, els.valSlt, els.valLlt]) {
+for (const el of [
+  els.valLow,
+  els.valHigh,
+  els.valSlt,
+  els.valLlt,
+  els.valOddb,
+  els.valMicrons,
+]) {
   if (el) el.dataset.empty = "true";
 }
 

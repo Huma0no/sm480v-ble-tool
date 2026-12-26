@@ -69,6 +69,13 @@
 
           <div class="meta-divider" aria-hidden="true"></div>
 
+          <div class="meta-item meta-item-center">
+            <span class="meta-label">Refrigerant</span>
+            <span id="refrigerant-badge" class="refrigerant-badge" data-empty="true">--</span>
+          </div>
+
+          <div class="meta-divider" aria-hidden="true"></div>
+
           <div class="meta-item meta-item-right">
             <span class="meta-label">Updated</span>
             <time id="last-updated" class="meta-value" datetime="">--:--:--</time>
@@ -180,7 +187,7 @@
                 <span class="card-unit">°F</span>
               </div>
               <div class="card-reading">
-                <output id="val-slt" class="reading-value" aria-label="Suction line temperature in degrees Fahrenheit">--.-</output>
+                <output id="val-slt" class="reading-value" aria-label="Suction line temperature in degrees Fahrenheit">--</output>
               </div>
             </article>
 
@@ -193,7 +200,35 @@
                 <span class="card-unit">°F</span>
               </div>
               <div class="card-reading">
-                <output id="val-llt" class="reading-value" aria-label="Liquid line temperature in degrees Fahrenheit">--.-</output>
+                <output id="val-llt" class="reading-value" aria-label="Liquid line temperature in degrees Fahrenheit">--</output>
+              </div>
+            </article>
+          </div>
+
+          <div class="telemetry-secondary-grid" aria-label="Auxiliary and vacuum telemetry">
+            <article class="telemetry-card telemetry-card-compact card-aux" id="card-oddb">
+              <div class="card-header">
+                <div class="card-title-group">
+                  <h2 class="card-code">ODDB</h2>
+                  <span class="card-desc">Outdoor Dry Bulb</span>
+                </div>
+                <span class="card-unit">°F</span>
+              </div>
+              <div class="card-reading card-reading-compact">
+                <output id="val-oddb" class="reading-value reading-value-compact" aria-label="Outdoor dry bulb temperature in degrees Fahrenheit">--</output>
+              </div>
+            </article>
+
+            <article class="telemetry-card telemetry-card-compact card-vac" id="card-vacuum">
+              <div class="card-header">
+                <div class="card-title-group">
+                  <h2 class="card-code">VACUUM</h2>
+                  <span id="vacuum-mode-desc" class="card-desc">Microns (Inactive)</span>
+                </div>
+                <span class="card-unit">μm</span>
+              </div>
+              <div class="card-reading card-reading-compact">
+                <output id="val-microns" class="reading-value reading-value-compact" aria-label="Vacuum reading in microns">--</output>
               </div>
             </article>
           </div>
@@ -237,6 +272,10 @@
                   <span class="legend-item">
                     <span class="legend-swatch legend-high" aria-hidden="true"></span>
                     <span>8–9, 12–13 HIGH / LLT</span>
+                  </span>
+                  <span class="legend-item">
+                    <span class="legend-swatch legend-aux" aria-hidden="true"></span>
+                    <span>15–17 VAC, 20–21 ODDB, 25 REF</span>
                   </span>
                   <span class="legend-item">
                     <span class="legend-swatch legend-changed" aria-hidden="true"></span>

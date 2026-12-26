@@ -60,8 +60,14 @@ export const BleState = Object.freeze({
  * @typedef {Object} BleTelemetryEvent
  * @property {number} lowPsig - Suction pressure (psig).
  * @property {number} highPsig - Liquid pressure (psig).
- * @property {number} sltF - Suction line temperature (°F).
- * @property {number} lltF - Liquid line temperature (°F).
+ * @property {number | null} sltF - Suction line temperature (°F) or null if disconnected.
+ * @property {number | null} lltF - Liquid line temperature (°F) or null if disconnected.
+ * @property {number | null} oddbF - Outdoor dry bulb temperature (°F) or null if disconnected.
+ * @property {number | null} vacuumFlag - Raw vacuum mode flag byte (0x00 = vacuum mode).
+ * @property {number | null} microns - Vacuum reading in microns (μm) when in vacuum mode, else null.
+ * @property {number | null} refrigerantId - Raw refrigerant ID byte.
+ * @property {string | null} refrigerant - Refrigerant name (e.g., "R-32", "Unknown (0xXX)").
+ * @property {string[]} bytes - Array of uppercase two-character hex byte strings.
  * @property {string} rawHex - Uppercase space-separated hex payload.
  * @property {string} timestamp - ISO-8601 UTC timestamp.
  * @property {number | null} rssi - Received Signal Strength Indicator in dBm.
@@ -757,10 +763,14 @@ export class Sm480vBleManager {
         this._setState(BleState.RECEIVING, `Receiving live telemetry from ${deviceName}`);
       }
 
+      const fmtTemp = (v) => (typeof v === "number" ? `${v.toFixed(1)} °F` : "--");
+      const vacPart = parsed.microns !== null ? ` | VAC ${parsed.microns} μm` : "";
+      const refPart = parsed.refrigerant ? ` | ${parsed.refrigerant}` : "";
+
       this._onReading(reading);
       this._log(
         "data",
-        `RX ${deviceName} (${rssi !== null ? `${rssi} dBm` : "RSSI n/a"}) | LOW ${parsed.lowPsig.toFixed(1)} psig | HIGH ${parsed.highPsig.toFixed(1)} psig | SLT ${parsed.sltF.toFixed(1)} °F | LLT ${parsed.lltF.toFixed(1)} °F`,
+        `RX ${deviceName} (${rssi !== null ? `${rssi} dBm` : "RSSI n/a"}) | LOW ${parsed.lowPsig.toFixed(1)} psig | HIGH ${parsed.highPsig.toFixed(1)} psig | SLT ${fmtTemp(parsed.sltF)} | LLT ${fmtTemp(parsed.lltF)} | ODDB ${fmtTemp(parsed.oddbF)}${vacPart}${refPart}`,
         parsed.rawHex
       );
     } catch (error) {

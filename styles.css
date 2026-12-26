@@ -30,6 +30,8 @@
   --hvac-low-muted: rgba(56, 189, 248, 0.14);
   --hvac-high: #f87171;
   --hvac-high-muted: rgba(248, 113, 113, 0.14);
+  --hvac-aux: #2dd4bf;
+  --hvac-vac: #22d3ee;
 
   /* Status Semantics */
   --status-idle-bg: #1e2632;
@@ -232,9 +234,36 @@ input {
   min-width: 0;
 }
 
+.meta-item-center {
+  align-items: center;
+  text-align: center;
+}
+
 .meta-item-right {
   align-items: flex-end;
   text-align: right;
+}
+
+.refrigerant-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px 9px;
+  border-radius: var(--radius-sm);
+  font-family: var(--font-mono);
+  font-size: 0.84rem;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  background-color: rgba(45, 212, 191, 0.14);
+  border: 1px solid rgba(45, 212, 191, 0.38);
+  color: #5eead4;
+  white-space: nowrap;
+}
+
+.refrigerant-badge[data-empty="true"] {
+  background-color: var(--bg-inset);
+  border-color: var(--border-subtle);
+  color: var(--text-muted);
 }
 
 .meta-label {
@@ -569,6 +598,19 @@ input {
   background-color: var(--hvac-high);
 }
 
+.card-aux::before {
+  background-color: var(--hvac-aux);
+}
+
+.card-vac::before {
+  background-color: var(--border-strong);
+  transition: background-color 180ms ease;
+}
+
+.card-vac.is-vacuum-active::before {
+  background-color: var(--hvac-vac);
+}
+
 .telemetry-card.is-updated {
   border-color: var(--border-strong);
 }
@@ -601,6 +643,19 @@ input {
 
 .card-high .card-code {
   color: var(--hvac-high);
+}
+
+.card-aux .card-code {
+  color: var(--hvac-aux);
+}
+
+.card-vac .card-code {
+  color: var(--text-secondary);
+  transition: color 180ms ease;
+}
+
+.card-vac.is-vacuum-active .card-code {
+  color: var(--hvac-vac);
 }
 
 .card-desc {
@@ -640,6 +695,26 @@ input {
 
 .reading-value[data-empty="true"] {
   color: var(--text-muted);
+}
+
+.telemetry-secondary-grid {
+  margin-top: 12px;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.telemetry-card-compact {
+  padding: 12px 14px 14px;
+  gap: 10px;
+}
+
+.card-reading-compact {
+  min-height: 40px;
+}
+
+.reading-value-compact {
+  font-size: clamp(1.7rem, 6.2vw, 2.35rem);
 }
 
 /* ==========================================================================
@@ -830,6 +905,14 @@ input {
   color: var(--hvac-high);
 }
 
+.byte-cell.is-mapped-aux {
+  border-bottom-color: var(--hvac-aux);
+}
+
+.byte-cell.is-mapped-aux .byte-idx {
+  color: var(--hvac-aux);
+}
+
 /* High-contrast diff accent for bytes changed compared to previous frame */
 .byte-cell.is-changed {
   background-color: rgba(245, 184, 0, 0.24);
@@ -847,6 +930,10 @@ input {
 
 .byte-cell.is-changed.is-mapped-high {
   border-bottom-color: var(--hvac-high);
+}
+
+.byte-cell.is-changed.is-mapped-aux {
+  border-bottom-color: var(--hvac-aux);
 }
 
 .byte-legend {
@@ -881,6 +968,10 @@ input {
 
 .legend-high {
   border-bottom: 2px solid var(--hvac-high);
+}
+
+.legend-aux {
+  border-bottom: 2px solid var(--hvac-aux);
 }
 
 .legend-changed {
@@ -1113,17 +1204,27 @@ input {
     grid-template-columns: 1fr 1.15fr;
   }
 
-  .telemetry-grid {
+  .telemetry-grid,
+  .telemetry-secondary-grid {
     gap: 14px;
+  }
+
+  .telemetry-secondary-grid {
+    margin-top: 14px;
   }
 
   .telemetry-card {
     padding: 18px 20px 20px;
   }
+
+  .telemetry-card-compact {
+    padding: 14px 18px 16px;
+  }
 }
 
 @media (max-width: 340px) {
-  .telemetry-grid {
+  .telemetry-grid,
+  .telemetry-secondary-grid {
     grid-template-columns: 1fr;
   }
 }
