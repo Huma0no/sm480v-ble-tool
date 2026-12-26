@@ -8,6 +8,8 @@
  * - One-time device authorization via `navigator.bluetooth.requestDevice()`
  * - Passive listening / auto-reconnect via `navigator.bluetooth.getDevices()`
  *   and `device.watchAdvertisements()` with clean `AbortController` teardown
+ * - 6-second inactivity watchdog with periodic 2-second checks, overlap guard,
+ *   and backoff to recover from Chrome Android BLE advertisement stalls
  * - Parsing `advertisementreceived` frames with `parseSm480vManufacturerData`
  * - Lifecycle state notifications and structured diagnostic logging
  */
@@ -19,6 +21,17 @@ import {
 } from "./sm480v-parser.js";
 
 /**
+ * Default watchdog timing constants (milliseconds).
+ * @readonly
+ */
+export const WATCHDOG_DEFAULTS = Object.freeze({
+  CHECK_INTERVAL_MS: 2000,
+  STALE_THRESHOLD_MS: 6000,
+  MAX_BACKOFF_MS: 30000,
+  RESTART_SETTLE_MS: 100,
+});
+
+/**
  * Lifecycle states emitted by {@link Sm480vBleManager}.
  * @readonly
  * @enum {string}
@@ -27,6 +40,7 @@ export const BleState = Object.freeze({
   IDLE: "idle",
   PAIRING: "pairing",
   WATCHING: "watching",
+  RECONNECTING: "reconnecting",
   RECEIVING: "receiving",
   ERROR: "error",
   UNSUPPORTED: "unsupported",
@@ -129,20 +143,37 @@ export function checkWebBluetoothSupport() {
 }
 
 /**
- * Manages pairing and passive advertisement monitoring for Fieldpiece SM480V
- * digital manifolds using Web Bluetooth.
+ * Manages pairing, passive advertisement monitoring, and inactivity watchdog
+ * recovery for Fieldpiece SM480V digital manifolds using Web Bluetooth.
  */
 export class Sm480vBleManager {
   /**
-   * @param {Object} [callbacks]
-   * @param {(state: string, detail?: string) => void} [callbacks.onStateChange] - Invoked on BLE state transitions.
-   * @param {(reading: BleTelemetryEvent) => void} [callbacks.onReading] - Invoked when a valid SM480V frame is decoded.
-   * @param {(entry: BleLogEntry) => void} [callbacks.onLog] - Invoked for diagnostic log entries.
+   * @param {Object} [options]
+   * @param {(state: string, detail?: string) => void} [options.onStateChange] - Invoked on BLE state transitions.
+   * @param {(reading: BleTelemetryEvent) => void} [options.onReading] - Invoked when a valid SM480V frame is decoded.
+   * @param {(entry: BleLogEntry) => void} [options.onLog] - Invoked for diagnostic log entries.
+   * @param {number} [options.watchdogCheckIntervalMs=2000] - Periodic watchdog check interval in ms.
+   * @param {number} [options.watchdogStaleMs=6000] - Inactivity timeout in ms before restarting watcher.
+   * @param {number} [options.watchdogMaxBackoffMs=30000] - Maximum backoff delay between consecutive restarts.
+   * @param {number} [options.restartSettleMs=100] - Brief delay between abort and re-watch for Android BLE stack cleanup.
    */
-  constructor({ onStateChange, onReading, onLog } = {}) {
+  constructor({
+    onStateChange,
+    onReading,
+    onLog,
+    watchdogCheckIntervalMs = WATCHDOG_DEFAULTS.CHECK_INTERVAL_MS,
+    watchdogStaleMs = WATCHDOG_DEFAULTS.STALE_THRESHOLD_MS,
+    watchdogMaxBackoffMs = WATCHDOG_DEFAULTS.MAX_BACKOFF_MS,
+    restartSettleMs = WATCHDOG_DEFAULTS.RESTART_SETTLE_MS,
+  } = {}) {
     this._onStateChange = typeof onStateChange === "function" ? onStateChange : () => {};
     this._onReading = typeof onReading === "function" ? onReading : () => {};
     this._onLog = typeof onLog === "function" ? onLog : () => {};
+
+    this._watchdogCheckIntervalMs = watchdogCheckIntervalMs;
+    this._watchdogStaleMs = watchdogStaleMs;
+    this._watchdogMaxBackoffMs = watchdogMaxBackoffMs;
+    this._restartSettleMs = restartSettleMs;
 
     /** @type {string} */
     this._state = BleState.IDLE;
@@ -158,6 +189,27 @@ export class Sm480vBleManager {
 
     /** @type {boolean} */
     this._isWatching = false;
+
+    /** @type {boolean} */
+    this._isRestarting = false;
+
+    /** @type {number | null} */
+    this._lastFrameAt = null;
+
+    /** @type {number | null} */
+    this._watchStartedAt = null;
+
+    /** @type {number} */
+    this._lastRestartAt = 0;
+
+    /** @type {number} */
+    this._consecutiveRestartsWithoutFrame = 0;
+
+    /** @type {number} */
+    this._consecutiveRestartFailures = 0;
+
+    /** @type {ReturnType<typeof setInterval> | null} */
+    this._watchdogTimerId = null;
 
     this._support = checkWebBluetoothSupport();
     if (!this._support.supported) {
@@ -187,6 +239,14 @@ export class Sm480vBleManager {
    */
   get support() {
     return this._support;
+  }
+
+  /**
+   * Epoch timestamp (ms) of the latest received 0x5046 frame, or null if none yet.
+   * @returns {number | null}
+   */
+  get lastFrameAt() {
+    return this._lastFrameAt;
   }
 
   /**
@@ -249,7 +309,9 @@ export class Sm480vBleManager {
       if (error && error.name === "NotFoundError") {
         this._log("warn", "Device pairing canceled or no matching SM480V found.");
         this._setState(
-          previousState === BleState.RECEIVING || previousState === BleState.WATCHING
+          previousState === BleState.RECEIVING ||
+            previousState === BleState.WATCHING ||
+            previousState === BleState.RECONNECTING
             ? previousState
             : BleState.IDLE
         );
@@ -266,7 +328,7 @@ export class Sm480vBleManager {
   /**
    * Starts passive advertisement watching on all authorized devices retrieved
    * from `navigator.bluetooth.getDevices()` and any devices paired during this
-   * session. Uses an `AbortController` for clean cancellation.
+   * session. Arms the 6-second inactivity watchdog with 2-second periodic checks.
    *
    * @returns {Promise<boolean>} True if at least one device watcher is active.
    */
@@ -278,7 +340,7 @@ export class Sm480vBleManager {
       return false;
     }
 
-    // Stop any previous watch cycle cleanly before starting a new one.
+    // Stop any previous watch cycle and watchdog cleanly before starting.
     this.stopWatching({ silent: true });
 
     const devices = await this._collectAuthorizedDevices();
@@ -292,14 +354,295 @@ export class Sm480vBleManager {
       return false;
     }
 
+    this._isWatching = true;
+    this._watchStartedAt = Date.now();
+    this._lastRestartAt = 0;
+    this._consecutiveRestartsWithoutFrame = 0;
+    this._consecutiveRestartFailures = 0;
+    this._setState(BleState.WATCHING, `Watching ${devices.length} device(s)...`);
+
+    const watchedCount = await this._attachWatchers(devices);
+
+    // Bail out safely if stopWatching() was called while awaiting watchAdvertisements().
+    if (!this._isWatching) {
+      return false;
+    }
+
+    if (watchedCount === 0) {
+      this.stopWatching({ silent: true });
+      const msg =
+        "Unable to watch advertisements. Verify Bluetooth is enabled and check chrome://flags/#enable-web-bluetooth-new-permissions-backend.";
+      this._setState(BleState.ERROR, msg);
+      return false;
+    }
+
+    this._startWatchdog();
+    return true;
+  }
+
+  /**
+   * Cleanly aborts the active `AbortController`, detaches listeners, and restarts
+   * `device.watchAdvertisements({ signal })` to recover from stalled Chrome
+   * Android BLE scans or tab backgrounding.
+   *
+   * Includes an overlap guard and Bluetooth adapter availability check.
+   *
+   * @param {Object} [options]
+   * @param {string} [options.reason="manual"] - Diagnostic reason ("watchdog", "visibility", or "manual").
+   * @param {boolean} [options.force=false] - Restart immediately even if recently restarted.
+   * @returns {Promise<boolean>} True if at least one watcher was restarted.
+   */
+  async restartWatching({ reason = "manual", force = false } = {}) {
+    if (!this._isWatching) {
+      return false;
+    }
+
+    if (this._isRestarting) {
+      return false;
+    }
+
+    const now = Date.now();
+    if (!force && this._lastRestartAt > 0 && now - this._lastRestartAt < this._watchdogCheckIntervalMs) {
+      return false;
+    }
+
+    this._isRestarting = true;
+    this._lastRestartAt = now;
+
+    try {
+      const btAvailable = await this._isBluetoothAdapterAvailable();
+      if (!btAvailable) {
+        this._consecutiveRestartFailures += 1;
+        this._log(
+          "warn",
+          "Bluetooth adapter is turned off or unavailable — delaying watcher restart."
+        );
+        if (this._isWatching) {
+          this._setState(BleState.RECONNECTING, "Waiting for Bluetooth adapter...");
+        }
+        return false;
+      }
+
+      if (reason === "watchdog") {
+        const elapsedSec = Math.round(
+          (now - Math.max(this._lastFrameAt ?? 0, this._watchStartedAt ?? now)) / 1000
+        );
+        this._log(
+          "warn",
+          `No frame for ${elapsedSec}s — restarting advertisement watcher...`
+        );
+      } else if (reason === "visibility") {
+        this._log("info", "Restarting BLE advertisement watcher after returning to foreground...");
+      } else {
+        this._log("info", "Restarting BLE advertisement watcher...");
+      }
+
+      this._setState(BleState.RECONNECTING, "Restarting advertisement watcher...");
+      this._teardownWatchers();
+
+      if (this._restartSettleMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, this._restartSettleMs));
+      }
+
+      // Abort restart if user turned watching OFF during the settle delay.
+      if (!this._isWatching) {
+        return false;
+      }
+
+      const devices = await this._collectAuthorizedDevices({ quiet: true });
+      if (!this._isWatching) {
+        return false;
+      }
+
+      if (devices.length === 0) {
+        this._consecutiveRestartFailures += 1;
+        this._log("warn", "No authorized BLE devices available during restart.");
+        return false;
+      }
+
+      const watchedCount = await this._attachWatchers(devices, { quiet: true });
+      if (!this._isWatching) {
+        return false;
+      }
+
+      if (watchedCount === 0) {
+        this._consecutiveRestartFailures += 1;
+        this._log(
+          "warn",
+          "Advertisement watcher restart failed (Bluetooth may be off); retrying with backoff."
+        );
+        this._setState(BleState.RECONNECTING, "Waiting to reconnect BLE watcher...");
+        return false;
+      }
+
+      this._consecutiveRestartFailures = 0;
+      if (reason === "watchdog") {
+        this._consecutiveRestartsWithoutFrame += 1;
+      } else {
+        this._consecutiveRestartsWithoutFrame = 0;
+      }
+      this._watchStartedAt = Date.now();
+      this._log(
+        "info",
+        `Advertisement watcher restarted on ${watchedCount} device(s).`
+      );
+      this._setState(BleState.WATCHING, "Listening for 0x5046 packets");
+      this._startWatchdog();
+      return true;
+    } finally {
+      this._isRestarting = false;
+    }
+  }
+
+  /**
+   * Stops all active advertisement watchers via `AbortController.abort()`,
+   * detaches event listeners, and clears the inactivity watchdog interval.
+   *
+   * @param {Object} [options]
+   * @param {boolean} [options.silent=false] - Suppress idle state/log emission (used during restarts).
+   */
+  stopWatching({ silent = false } = {}) {
+    this._stopWatchdog();
+    this._teardownWatchers();
+
+    const wasWatching = this._isWatching;
+    this._isWatching = false;
+    this._isRestarting = false;
+    this._watchStartedAt = null;
+    this._consecutiveRestartsWithoutFrame = 0;
+    this._consecutiveRestartFailures = 0;
+
+    if (!silent) {
+      if (wasWatching) {
+        this._log("info", "Stopped watching BLE advertisements.");
+      }
+      if (this._support.supported) {
+        this._setState(BleState.IDLE);
+      }
+    }
+  }
+
+  /**
+   * Starts the periodic inactivity watchdog interval (default every 2s).
+   *
+   * @private
+   */
+  _startWatchdog() {
+    this._stopWatchdog();
+    this._watchdogTimerId = setInterval(() => {
+      void this._checkWatchdog();
+    }, this._watchdogCheckIntervalMs);
+  }
+
+  /**
+   * Clears the periodic inactivity watchdog interval if running.
+   *
+   * @private
+   */
+  _stopWatchdog() {
+    if (this._watchdogTimerId !== null) {
+      clearInterval(this._watchdogTimerId);
+      this._watchdogTimerId = null;
+    }
+  }
+
+  /**
+   * Evaluates elapsed time since the latest received 0x5046 frame (or watch
+   * start) and triggers a guarded watcher restart if stalled beyond threshold.
+   *
+   * @returns {Promise<void>}
+   * @private
+   */
+  async _checkWatchdog() {
+    if (!this._isWatching || this._isRestarting) {
+      return;
+    }
+
+    const now = Date.now();
+    const lastActivity = Math.max(
+      this._lastFrameAt ?? 0,
+      this._watchStartedAt ?? 0,
+      this._lastRestartAt ?? 0
+    );
+    if (lastActivity === 0) {
+      return;
+    }
+
+    const backoffSteps =
+      this._consecutiveRestartFailures > 0
+        ? this._consecutiveRestartFailures
+        : this._consecutiveRestartsWithoutFrame;
+
+    // Exact 6s timeout on first stall; exponential backoff if repeated restarts
+    // fail or keep seeing zero frames (e.g., manifold powered off or BT disabled).
+    const effectiveThresholdMs = Math.min(
+      this._watchdogMaxBackoffMs,
+      this._watchdogStaleMs * 2 ** Math.min(backoffSteps, 3)
+    );
+
+    if (now - lastActivity >= effectiveThresholdMs) {
+      await this.restartWatching({ reason: "watchdog" });
+    }
+  }
+
+  /**
+   * Checks `navigator.bluetooth.getAvailability()` if supported by the browser.
+   * Defaults to `true` when the API is unavailable so watching is never blocked.
+   *
+   * @returns {Promise<boolean>}
+   * @private
+   */
+  async _isBluetoothAdapterAvailable() {
+    if (typeof navigator === "undefined" || typeof navigator.bluetooth?.getAvailability !== "function") {
+      return true;
+    }
+    try {
+      const available = await navigator.bluetooth.getAvailability();
+      return available !== false;
+    } catch {
+      return true;
+    }
+  }
+
+  /**
+   * Aborts the active `AbortController` and removes all `advertisementreceived`
+   * listeners without altering `_isWatching` or clearing the watchdog timer.
+   *
+   * @private
+   */
+  _teardownWatchers() {
+    if (this._watchAbortController) {
+      this._watchAbortController.abort();
+      this._watchAbortController = null;
+    }
+
+    for (const { device, listener } of this._activeWatchers.values()) {
+      device.removeEventListener("advertisementreceived", listener);
+    }
+    this._activeWatchers.clear();
+  }
+
+  /**
+   * Attaches `advertisementreceived` listeners and calls
+   * `device.watchAdvertisements({ signal })` for each authorized device.
+   *
+   * @param {BluetoothDevice[]} devices
+   * @param {Object} [options]
+   * @param {boolean} [options.quiet=false] - Reduce routine per-device info logs during watchdog restarts.
+   * @returns {Promise<number>} Count of devices actively watched.
+   * @private
+   */
+  async _attachWatchers(devices, { quiet = false } = {}) {
     this._watchAbortController = new AbortController();
     const { signal } = this._watchAbortController;
-    this._isWatching = true;
-    this._setState(BleState.WATCHING, `Watching ${devices.length} device(s)...`);
 
     let watchedCount = 0;
 
     for (const device of devices) {
+      if (!this._isWatching || signal.aborted) {
+        break;
+      }
+
       if (typeof device.watchAdvertisements !== "function") {
         this._log(
           "error",
@@ -315,10 +658,12 @@ export class Sm480vBleManager {
       try {
         await device.watchAdvertisements({ signal });
         watchedCount += 1;
-        this._log(
-          "info",
-          `Watching BLE advertisements from "${device.name || "Unnamed Device"}" (${device.id}).`
-        );
+        if (!quiet) {
+          this._log(
+            "info",
+            `Watching BLE advertisements from "${device.name || "Unnamed Device"}" (${device.id}).`
+          );
+        }
       } catch (error) {
         device.removeEventListener("advertisementreceived", listener);
         this._activeWatchers.delete(device.id);
@@ -335,68 +680,33 @@ export class Sm480vBleManager {
       }
     }
 
-    if (watchedCount === 0) {
-      this.stopWatching({ silent: true });
-      const msg =
-        "Unable to watch advertisements. Verify Bluetooth is enabled and check chrome://flags/#enable-web-bluetooth-new-permissions-backend.";
-      this._setState(BleState.ERROR, msg);
-      return false;
-    }
-
-    return true;
-  }
-
-  /**
-   * Stops all active advertisement watchers via `AbortController.abort()` and
-   * detaches event listeners.
-   *
-   * @param {Object} [options]
-   * @param {boolean} [options.silent=false] - Suppress idle state/log emission (used during restarts).
-   */
-  stopWatching({ silent = false } = {}) {
-    if (this._watchAbortController) {
-      this._watchAbortController.abort();
-      this._watchAbortController = null;
-    }
-
-    for (const { device, listener } of this._activeWatchers.values()) {
-      device.removeEventListener("advertisementreceived", listener);
-    }
-    this._activeWatchers.clear();
-
-    const wasWatching = this._isWatching;
-    this._isWatching = false;
-
-    if (!silent) {
-      if (wasWatching) {
-        this._log("info", "Stopped watching BLE advertisements.");
-      }
-      if (this._support.supported) {
-        this._setState(BleState.IDLE);
-      }
-    }
+    return watchedCount;
   }
 
   /**
    * Gathers previously permitted devices from `navigator.bluetooth.getDevices()`
    * and merges them with devices paired in the current session.
    *
+   * @param {Object} [options]
+   * @param {boolean} [options.quiet=false]
    * @returns {Promise<BluetoothDevice[]>}
    * @private
    */
-  async _collectAuthorizedDevices() {
+  async _collectAuthorizedDevices({ quiet = false } = {}) {
     if (typeof navigator.bluetooth.getDevices === "function") {
       try {
         const persisted = await navigator.bluetooth.getDevices();
         for (const device of persisted) {
           this._knownDevices.set(device.id, device);
         }
-        this._log("info", `getDevices() returned ${persisted.length} authorized device(s).`);
+        if (!quiet) {
+          this._log("info", `getDevices() returned ${persisted.length} authorized device(s).`);
+        }
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         this._log("warn", `getDevices() unavailable or rejected: ${message}`);
       }
-    } else {
+    } else if (!quiet) {
       this._log(
         "warn",
         "navigator.bluetooth.getDevices() is not available; using session-paired devices only."
@@ -408,7 +718,8 @@ export class Sm480vBleManager {
 
   /**
    * Processes incoming `advertisementreceived` events, extracts Fieldpiece
-   * manufacturer data (`0x5046`), parses telemetry, and notifies listeners.
+   * manufacturer data (`0x5046`), parses telemetry, updates `lastFrameAt`, and
+   * notifies listeners.
    *
    * @param {BluetoothAdvertisingEvent} event
    * @private
@@ -436,6 +747,11 @@ export class Sm480vBleManager {
         deviceName,
         deviceId,
       };
+
+      // Reset watchdog inactivity and backoff counters on every valid frame.
+      this._lastFrameAt = Date.now();
+      this._consecutiveRestartsWithoutFrame = 0;
+      this._consecutiveRestartFailures = 0;
 
       if (this._state !== BleState.RECEIVING) {
         this._setState(BleState.RECEIVING, `Receiving live telemetry from ${deviceName}`);

@@ -3,10 +3,11 @@
  * @description Main UI controller for the SM480V BLE Tool standalone PWA.
  *
  * Connects {@link Sm480vBleManager} to the DOM: renders live 4-channel HVAC
- * manifold telemetry (LOW, HIGH, SLT, LLT), status pill, RSSI signal readout,
- * last-updated timestamp, pairing/watch controls, persisted auto-watch
- * preference, live byte-level diff highlighting for reverse engineering
- * unknown 0x5046 payload offsets, and labeled JSON snapshot copying.
+ * manifold telemetry (LOW, HIGH, SLT, LLT), status pill (including watchdog
+ * reconnecting feedback), RSSI signal readout, last-updated timestamp,
+ * pairing/watch controls, Screen Wake Lock management, foreground visibility
+ * recovery, persisted auto-watch preference, live byte-level diff highlighting,
+ * and labeled JSON snapshot copying.
  */
 
 import {
@@ -26,6 +27,7 @@ const STATUS_LABELS = Object.freeze({
   [BleState.IDLE]: "Idle",
   [BleState.PAIRING]: "Pairing",
   [BleState.WATCHING]: "Watching",
+  [BleState.RECONNECTING]: "Reconnecting",
   [BleState.RECEIVING]: "Live",
   [BleState.ERROR]: "Error",
   [BleState.UNSUPPORTED]: "Unsupported",
@@ -95,6 +97,11 @@ let latestReading = null;
 let pulseTimeoutId = null;
 let snapshotStatusTimeoutId = null;
 let simTick = 0;
+
+/** @type {WakeLockSentinel | null} */
+let wakeLockSentinel = null;
+let wakeLockUnsupportedLogged = false;
+let lastStateDetail = "";
 
 /**
  * Formats an ISO timestamp string to local wall-clock time (HH:MM:SS).
@@ -440,43 +447,182 @@ function renderReading(reading) {
 }
 
 /**
+ * Returns true if a Screen Wake Lock sentinel is currently held and active.
+ *
+ * @returns {boolean}
+ */
+function hasActiveWakeLock() {
+  return Boolean(wakeLockSentinel && !wakeLockSentinel.released);
+}
+
+/**
+ * Returns true if the Auto-connect / Watch toggle is currently ON.
+ *
+ * @returns {boolean}
+ */
+function isWatchToggleEnabled() {
+  return Boolean(els.toggleWatch?.checked) || bleManager.isWatching;
+}
+
+/**
+ * Updates the watch toggle sublabel based on current BLE state and Wake Lock status.
+ *
+ * @param {string} state
+ * @param {string} [detail]
+ */
+function updateWatchSublabel(state, detail = "") {
+  if (!els.watchSublabel) return;
+  const wakeSuffix = hasActiveWakeLock() ? " · Wake Lock on" : "";
+
+  if (state === BleState.RECEIVING) {
+    els.watchSublabel.textContent = `Receiving live ads${wakeSuffix}`;
+  } else if (state === BleState.WATCHING) {
+    els.watchSublabel.textContent = `Listening for 0x5046${wakeSuffix}`;
+  } else if (state === BleState.RECONNECTING) {
+    els.watchSublabel.textContent = detail || "Restarting BLE watcher...";
+  } else if (state === BleState.PAIRING) {
+    els.watchSublabel.textContent = "Authorizing manifold...";
+  } else {
+    els.watchSublabel.textContent = "Passive listen off";
+  }
+}
+
+/**
+ * Requests a Screen Wake Lock (`navigator.wakeLock.request("screen")`) when
+ * supported and the document is visible. Logs acquisition and automatic release
+ * events in the Debug Log.
+ *
+ * @returns {Promise<boolean>} True if a wake lock is active.
+ */
+async function acquireWakeLock() {
+  const supported =
+    typeof navigator !== "undefined" &&
+    "wakeLock" in navigator &&
+    typeof navigator.wakeLock?.request === "function";
+
+  if (!supported) {
+    if (!wakeLockUnsupportedLogged) {
+      wakeLockUnsupportedLogged = true;
+      appendLogEntry({
+        level: "info",
+        timestamp: new Date().toISOString(),
+        message: "Screen Wake Lock API not supported in this browser.",
+      });
+    }
+    return false;
+  }
+
+  if (document.visibilityState !== "visible") {
+    return false;
+  }
+
+  if (hasActiveWakeLock()) {
+    return true;
+  }
+
+  try {
+    const sentinel = await navigator.wakeLock.request("screen");
+
+    // If watching was turned off while awaiting request(), release immediately.
+    if (!isWatchToggleEnabled()) {
+      await sentinel.release();
+      return false;
+    }
+
+    wakeLockSentinel = sentinel;
+    sentinel.addEventListener("release", () => {
+      if (wakeLockSentinel === sentinel) {
+        wakeLockSentinel = null;
+      }
+      updateWatchSublabel(bleManager.state, lastStateDetail);
+      appendLogEntry({
+        level: "info",
+        timestamp: new Date().toISOString(),
+        message: "Screen Wake Lock released.",
+      });
+    });
+
+    updateWatchSublabel(bleManager.state, lastStateDetail);
+    appendLogEntry({
+      level: "info",
+      timestamp: new Date().toISOString(),
+      message: "Screen Wake Lock acquired.",
+    });
+    return true;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    appendLogEntry({
+      level: "warn",
+      timestamp: new Date().toISOString(),
+      message: `Screen Wake Lock request failed: ${message}`,
+    });
+    return false;
+  }
+}
+
+/**
+ * Releases any active Screen Wake Lock sentinel cleanly.
+ *
+ * @returns {Promise<void>}
+ */
+async function releaseWakeLock() {
+  const sentinel = wakeLockSentinel;
+  wakeLockSentinel = null;
+  if (!sentinel || sentinel.released) {
+    updateWatchSublabel(bleManager.state, lastStateDetail);
+    return;
+  }
+
+  try {
+    await sentinel.release();
+  } catch {
+    // Ignore errors if the browser already released the sentinel.
+  }
+  updateWatchSublabel(bleManager.state, lastStateDetail);
+}
+
+/**
  * Synchronizes the header status pill and watch toggle UI with manager state.
  *
  * @param {string} state
  * @param {string} [detail]
  */
 function renderState(state, detail = "") {
+  lastStateDetail = detail;
+
   if (els.statusPill && els.statusLabel) {
     els.statusPill.dataset.state = state;
     els.statusLabel.textContent = STATUS_LABELS[state] ?? state;
   }
 
-  const isWatching = state === BleState.WATCHING || state === BleState.RECEIVING;
+  const isWatching =
+    state === BleState.WATCHING ||
+    state === BleState.RECEIVING ||
+    state === BleState.RECONNECTING;
+
   if (els.toggleWatch) {
     els.toggleWatch.checked = isWatching;
     els.toggleWatch.setAttribute("aria-checked", String(isWatching));
   }
 
-  if (els.watchSublabel) {
-    if (state === BleState.RECEIVING) {
-      els.watchSublabel.textContent = "Receiving live advertisements";
-    } else if (state === BleState.WATCHING) {
-      els.watchSublabel.textContent = "Listening for 0x5046 packets";
-    } else if (state === BleState.PAIRING) {
-      els.watchSublabel.textContent = "Authorizing manifold...";
-    } else {
-      els.watchSublabel.textContent = "Passive listen off";
-    }
-  }
+  updateWatchSublabel(state, detail);
 
   if (state === BleState.UNSUPPORTED) {
     showNotice(detail || "Web Bluetooth is unavailable in this browser.", "error");
     if (els.btnPair) els.btnPair.disabled = true;
     if (els.toggleWatch) els.toggleWatch.disabled = true;
+    void releaseWakeLock();
   } else if (state === BleState.ERROR && detail) {
     showNotice(detail, "error");
-  } else if (state === BleState.RECEIVING || state === BleState.WATCHING) {
-    // Clear transient errors once watching/receiving succeeds.
+    void releaseWakeLock();
+  } else if (state === BleState.IDLE) {
+    void releaseWakeLock();
+  } else if (
+    state === BleState.RECEIVING ||
+    state === BleState.WATCHING ||
+    state === BleState.RECONNECTING
+  ) {
+    // Clear transient errors once watching/reconnecting/receiving is active.
     if (bleManager.support.reason) {
       showNotice(bleManager.support.reason, "warn");
     } else {
@@ -610,6 +756,9 @@ els.btnPair?.addEventListener("click", async () => {
       els.deviceNameReadout.textContent = device.name || `ID: ${device.id.slice(0, 12)}`;
     }
     saveAutoWatchPref(true);
+    if (bleManager.isWatching) {
+      void acquireWakeLock();
+    }
   }
 });
 
@@ -619,13 +768,17 @@ els.toggleWatch?.addEventListener("change", async () => {
 
   if (wantWatch) {
     const started = await bleManager.startWatching();
-    if (!started) {
+    if (started) {
+      void acquireWakeLock();
+    } else {
       els.toggleWatch.checked = false;
       els.toggleWatch.setAttribute("aria-checked", "false");
       saveAutoWatchPref(false);
+      void releaseWakeLock();
     }
   } else {
     bleManager.stopWatching();
+    void releaseWakeLock();
   }
 });
 
@@ -711,13 +864,41 @@ if (bleManager.support.supported && loadAutoWatchPref()) {
     message: "Auto-connect enabled: checking previously authorized BLE devices...",
   });
   bleManager.startWatching().then((started) => {
-    if (!started) {
+    if (started) {
+      void acquireWakeLock();
+    } else {
       saveAutoWatchPref(false);
     }
   });
 }
 
-// Clean up active AbortController watcher when leaving the page.
+// Recover Wake Lock and restart BLE advertisement watcher when returning to foreground.
+document.addEventListener("visibilitychange", async () => {
+  if (document.visibilityState !== "visible") {
+    return;
+  }
+
+  if (!isWatchToggleEnabled()) {
+    return;
+  }
+
+  appendLogEntry({
+    level: "info",
+    timestamp: new Date().toISOString(),
+    message: "Tab visible again — re-checking BLE watcher and Wake Lock.",
+  });
+
+  void acquireWakeLock();
+
+  if (bleManager.isWatching) {
+    await bleManager.restartWatching({ reason: "visibility", force: true });
+  } else if (els.toggleWatch?.checked) {
+    await bleManager.startWatching();
+  }
+});
+
+// Clean up active AbortController watcher, watchdog, and Wake Lock when leaving the page.
 window.addEventListener("pagehide", () => {
   bleManager.stopWatching({ silent: true });
+  void releaseWakeLock();
 });

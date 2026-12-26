@@ -183,6 +183,26 @@ input {
   border-color: rgba(245, 184, 0, 0.35);
 }
 
+.status-pill[data-state="reconnecting"] {
+  background-color: rgba(249, 115, 22, 0.2);
+  color: #fdba74;
+  border-color: rgba(251, 146, 60, 0.45);
+}
+
+.status-pill[data-state="reconnecting"] .status-dot {
+  animation: status-dot-pulse 1.1s ease-in-out infinite;
+}
+
+@keyframes status-dot-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.28;
+  }
+}
+
 .status-pill[data-state="receiving"] {
   background-color: var(--status-live-bg);
   color: var(--status-live-fg);
